@@ -1,69 +1,111 @@
 #include "Hooks.h"
 #include <algorithm>
-#include <bit>
-#include <cmath>
-#include <limits>
+#include <utility>
 
 namespace Hooks {
-    uint32_t Hook_hkbClipGenerator::ComputeStartTime(const RE::hkbClipGenerator* a_this, const AnimationMotionRevolution::hkbContext* a_hkbContext) {
-        if (const RE::hkaAnimation* boundAnimation = AnimationMotionRevolution::GetBoundAnimation(a_this)) {
-            if (const RE::hkbCharacter* hkbCharacter = a_hkbContext ? a_hkbContext->character : nullptr) {
-                auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
-                RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+    // Called when animations are activated by clip generators
+    void Hook_hkbClipGenerator::ComputeStartTime(const RE::hkbClipGenerator* a_this, const AnimationMotionRevolution::hkbContext* a_hkbContext) {
+        const RE::hkbCharacter* hkbCharacter = a_hkbContext->character;     // 59252 already dereferences a_hkbContext and character
+        const RE::hkaAnimation* boundAnimation = AnimationMotionRevolution::GetBoundAnimation(a_this);
+        auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
 
-                AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
-
-                if (animMotionData && animMotionData->animation == boundAnimation) {
-                    animMotionData->activeCount++;
+        bool isSameAnimation = false;
+        const RE::hkaAnimation* previousAnimation = nullptr;
+        if (!characterClipAnimMotionMap->Empty()) {
+            RE::BSReadLockGuard lockguard(characterClipAnimMotionMap->lock);
+            if (const auto* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name)) {
+                if (animMotionData->animation == boundAnimation) {
+                    isSameAnimation = true;
                 }
                 else {
-                    animMotionData = nullptr;
-
-                    for (const RE::hkaAnnotationTrack& annotationTrack : boundAnimation->annotationTracks) {
-                        for (const RE::hkaAnnotationTrack::Annotation& annotation : annotationTrack.annotations) {
-                            auto dataParsed = AnimationMotionRevolution::ParseAnnotation(annotation);
-
-                            if (auto* translation = std::get_if<AnimationMotionRevolution::Translation>(&dataParsed)) {
-                                if (animMotionData) {
-                                    animMotionData->Add(translation);
-                                }
-                                else {
-                                    animMotionData = characterClipAnimMotionMap->Add(hkbCharacter, a_this->name, AnimationMotionRevolution::AnimMotionData{ boundAnimation, translation });
-                                }
-                            }
-                            else if (auto* rotation = std::get_if<AnimationMotionRevolution::Rotation>(&dataParsed)) {
-                                if (animMotionData) {
-                                    animMotionData->Add(rotation);
-                                }
-                                else {
-                                    animMotionData = characterClipAnimMotionMap->Add(hkbCharacter, a_this->name, AnimationMotionRevolution::AnimMotionData{ boundAnimation, rotation });
-                                }
-                            }
-                        }
-
-                        if (animMotionData) {
-                            animMotionData->SortListsByTime();
-                            break;
-                        }
-                    }
+                    previousAnimation = animMotionData->animation;
                 }
             }
         }
 
-        return _ComputeStartTime(a_this);
+        // Animation activation is multithreaded, therefore keep track of the number of times they are activated
+        if (isSameAnimation) {
+            bool updatedExisting = false;
+            {
+                RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+                if (auto* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
+                    animMotionData && animMotionData->animation == boundAnimation) {
+                    animMotionData->activeCount++;
+                    updatedExisting = true;
+                }
+            }
+            if (updatedExisting) {
+                _ComputeStartTime(a_this);
+                return;
+            }
+        }
+
+        AnimationMotionRevolution::AnimMotionData parsedMotionData{boundAnimation};
+        if (boundAnimation) {
+            for (const RE::hkaAnnotationTrack& annotationTrack : boundAnimation->annotationTracks) {
+                for (const RE::hkaAnnotationTrack::Annotation& annotation : annotationTrack.annotations) {
+                    auto dataParsed = AnimationMotionRevolution::ParseAnnotation(annotation);
+
+                    if (auto* translation = std::get_if<AnimationMotionRevolution::Translation>(&dataParsed)) {
+                        parsedMotionData.Add(translation);
+                    }
+                    else if (auto* rotation = std::get_if<AnimationMotionRevolution::Rotation>(&dataParsed)) {
+                        parsedMotionData.Add(rotation);
+                    }
+                }
+
+                if (!parsedMotionData.Empty()) {
+                    parsedMotionData.SortListsByTime();
+                    break;      // AMR support only for annotations in the same track, quit the loop when found
+                }
+            }
+        }
+
+        if (!parsedMotionData.Empty()) {
+            RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+            AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
+
+            if (animMotionData && animMotionData->animation == boundAnimation) {
+                animMotionData->activeCount++;
+            }
+            else {
+                characterClipAnimMotionMap->Add(hkbCharacter, a_this->name, std::move(parsedMotionData));
+            }
+        }
+        // Clear stale motion if this clip switched to an animation without custom motion
+        else if (previousAnimation) {
+            RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+            if (auto* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
+                animMotionData && animMotionData->animation == previousAnimation) {
+                characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
+            }
+        }
+
+        _ComputeStartTime(a_this);
     }
 
+    // Called when animations are deactivated by clip generators
     void Hook_hkbClipGenerator::ResetIgnoreStartTime(const RE::hkbClipGenerator* a_this, const AnimationMotionRevolution::hkbContext* a_hkbContext) {
-        if (const RE::hkaAnimation* boundAnimation = AnimationMotionRevolution::GetBoundAnimation(a_this)) {
-            if (const RE::hkbCharacter* hkbCharacter = a_hkbContext ? a_hkbContext->character : nullptr) {
-                auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
-                RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+        auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
+        if (!characterClipAnimMotionMap->Empty()) {
+            if (const RE::hkaAnimation* boundAnimation = AnimationMotionRevolution::GetBoundAnimation(a_this)) {
+                const RE::hkbCharacter* hkbCharacter = a_hkbContext->character;
+                bool hasMatchingEntry = false;
+                {
+                    RE::BSReadLockGuard lockguard(characterClipAnimMotionMap->lock);
+                    if (const auto* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name)) {
+                        hasMatchingEntry = (animMotionData->animation == boundAnimation);
+                    }
+                }
 
-                AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
-
-                if (animMotionData && animMotionData->animation == boundAnimation) {
-                    if (--animMotionData->activeCount == 0) {
-                        characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
+                // Animation deactivation is also multithreaded, erase from the list when deactivated same times as activated
+                if (hasMatchingEntry) {
+                    RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+                    if (auto* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
+                        animMotionData && animMotionData->animation == boundAnimation) {
+                        if (--animMotionData->activeCount <= 0) {
+                            characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
+                        }
                     }
                 }
             }
@@ -72,206 +114,118 @@ namespace Hooks {
         _ResetIgnoreStartTime(a_this);
     }
 
-    void Hook_MotionDataContainer::ProcessTranslationData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_motionTime, RE::NiPoint3& a_translation, const RE::BSFixedString* a_clipName, RE::Character* a_character) {
-        bool unk10 = true;
-        bool hasCustomMotion = false;
-        RE::hkbCharacter* hkbCharacter = AnimationMotionRevolution::GethkbCharacter(a_character);
+    void Hook_MotionDataContainer::ProcessTranslationData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_startTime, float a_endTime, RE::NiPoint3& a_startTranslation, RE::NiPoint3& a_endTranslation, const RE::BSFixedString* a_clipName, RE::Character* a_character, const RE::BSAnimationGraphManager* a_animationGraphManager) {
+        auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
+        if (!characterClipAnimMotionMap->Empty()) {
+            bool hasCustomMotion = false;
+            bool hasActiveZMotion = false;
+            const RE::hkbCharacter* hkbCharacter = AnimationMotionRevolution::GethkbCharacter(a_animationGraphManager);
 
-        {
-            auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
-            RE::BSReadLockGuard lockguard(characterClipAnimMotionMap->lock);
+            {
+                RE::BSReadLockGuard lockguard(characterClipAnimMotionMap->lock);
+                AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, *a_clipName);
 
-            AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, *a_clipName);
+                if (animMotionData && !animMotionData->translationList.empty()) {
+                    hasCustomMotion = true;
+                    a_startTranslation = animMotionData->EvaluateTranslation(a_startTime);
+                    a_endTranslation = animMotionData->EvaluateTranslation(a_endTime);
 
-            if (animMotionData && !animMotionData->translationList.empty()) {
-                hasCustomMotion = true;
-                const auto& customTranslationList = animMotionData->translationList;
-                float endMotionTime = customTranslationList.back().time;
-                float curMotionTime = std::clamp(a_motionTime, 0.0f, endMotionTime);
-                auto segCount = static_cast<uint32_t>(customTranslationList.size());
+                    hasActiveZMotion = (std::min(a_startTime, a_endTime) <= animMotionData->GetTranslationEndTime()) &&
+                        (a_startTranslation.z != 0.0f || a_endTranslation.z != 0.0f);
+                }
+            }
 
-                for (uint32_t segIndex = 1; segIndex <= segCount; segIndex++) {
-                    float curSegMotionTime = customTranslationList[segIndex - 1].time;
-                    if (curMotionTime <= curSegMotionTime) {
-                        uint32_t prevSegIndex = segIndex - 1;
-                        float segProgress = 1.0f;
-                        float prevSegMotionTime = prevSegIndex ? customTranslationList[prevSegIndex - 1].time : 0.0f;
-
-                        float curSegMotionDuration = curSegMotionTime - prevSegMotionTime;
-                        if (curSegMotionDuration > std::numeric_limits<float>::epsilon()) {
-                            segProgress = (curMotionTime - prevSegMotionTime) / curSegMotionDuration;
-                        }
-
-                        const RE::NiPoint3& curSegTranslation = customTranslationList[segIndex - 1].delta;
-                        const RE::NiPoint3& prevSegTranslation = prevSegIndex
-                            ? customTranslationList[prevSegIndex - 1].delta
-                            : RE::NiPoint3{0.0f, 0.0f, 0.0f};
-
-                        a_translation = (curSegTranslation * segProgress + prevSegTranslation * (1.0f - segProgress));
-                        unk10 = (a_translation.z == 0.0f);
-                        break;
+            if (hasCustomMotion) {
+                if (hasActiveZMotion) {
+                    if (auto* characterController = a_character->GetCharController()) {
+                        AnimationMotionRevolution::ActiveZMotionTracker::Add(&characterController->context);
                     }
                 }
-            }
-        }
-
-        if (!hasCustomMotion) {
-            if (a_this->translationSegCount > static_cast<uint32_t>(a_this->IsTranslationDataAligned())) {
-                _ProcessTranslationData(&a_this->translationDataPtr, a_motionTime, a_translation);
-            }
-            else {
-                a_translation = RE::NiPoint3{0.0f, 0.0f, 0.0f};
-            }
-        }
-
-        if (auto* charController = a_character->GetCharController()) {
-            auto* charStateOnGround = static_cast<RE::bhkCharacterStateOnGround*>(charController->context.stateManager->registeredState[RE::hkpCharacterStateType::kOnGround]);
-            charStateOnGround->unk10 = unk10;
-        }
-    }
-
-    void Hook_MotionDataContainer::ProcessRotationData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_motionTime, RE::NiQuaternion& a_rotation, const RE::BSFixedString* a_clipName, RE::Character* a_character) {
-        RE::hkbCharacter* hkbCharacter = AnimationMotionRevolution::GethkbCharacter(a_character);
-
-        {
-            auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
-            RE::BSReadLockGuard lockguard(characterClipAnimMotionMap->lock);
-
-            AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, *a_clipName);
-
-            if (animMotionData && !animMotionData->rotationList.empty()) {
-                const auto& customRotationList = animMotionData->rotationList;
-                float endMotionTime = customRotationList.back().time;
-                float curMotionTime = std::clamp(a_motionTime, 0.0f, endMotionTime);
-                auto segCount = static_cast<uint32_t>(customRotationList.size());
-
-                for (uint32_t segIndex = 1; segIndex <= segCount; segIndex++) {
-                    float curSegMotionTime = customRotationList[segIndex - 1].time;
-                    if (curMotionTime <= curSegMotionTime) {
-                        uint32_t prevSegIndex = segIndex - 1;
-                        float segProgress = 1.0f;
-                        float prevSegMotionTime = prevSegIndex ? customRotationList[prevSegIndex - 1].time : 0.0f;
-
-                        float curSegMotionDuration = curSegMotionTime - prevSegMotionTime;
-                        if (curSegMotionDuration > std::numeric_limits<float>::epsilon()) {
-                            segProgress = (curMotionTime - prevSegMotionTime) / curSegMotionDuration;
-                        }
-
-                        const RE::NiQuaternion& curSegRotation = customRotationList[segIndex - 1].delta;
-                        const RE::NiQuaternion& prevSegRotation = prevSegIndex
-                            ? customRotationList[prevSegIndex - 1].delta
-                            : RE::NiQuaternion{1.0f, 0.0f, 0.0f, 0.0f};
-
-                        _InterpolateRotation(a_rotation, segProgress, prevSegRotation, curSegRotation);
-                        return;
-                    }
-                }
-            }
-        }
-
-        if (a_this->rotationSegCount > static_cast<uint32_t>(a_this->IsRotationDataAligned())) {
-            _ProcessRotationData(&a_this->rotationDataPtr, a_motionTime, a_rotation);
-            return;
-        }
-
-        a_rotation = RE::NiQuaternion{1.0f, 0.0f, 0.0f, 0.0f};
-    }
-
-    RE::hkpCharacterStateType Hook_bhkCharacterController::GetCharacterState(RE::hkpCharacterContext* a_this) {
-        auto* charStateOnGround = static_cast<RE::bhkCharacterStateOnGround*>(a_this->stateManager->registeredState[RE::hkpCharacterStateType::kOnGround]);
-        return charStateOnGround->unk10 ? a_this->currentState : RE::hkpCharacterStateType::kSwimming;
-    }
-
-    void Hook_bhkCharacterStateOnGround::SimulateStatePhysics(RE::bhkCharacterStateOnGround* a_this, RE::bhkCharacterController* a_characterController) {
-        RE::bhkWorld* world = a_characterController->GetWorldImpl();
-        RE::hkVector4 gravity = *_GetGravity(world);
-
-        auto& unk31E = *REX::ADJUST_POINTER<uint8_t>(a_characterController, 0x31E);
-
-        if (a_this->unk10 != 0 &&
-            a_characterController->flags.none(RE::CHARACTER_FLAGS::kSupport) &&
-            unk31E == 0 &&
-            (a_characterController->wantState == a_characterController->context.currentState ||
-                a_characterController->wantState == RE::hkpCharacterStateType::kTotal)) {
-
-            RE::hkVector4 position{};
-            a_characterController->GetPosition(position, true);
-
-            RE::CFilter collisionFilterInfo{};
-            a_characterController->GetCollisionFilterInfo(collisionFilterInfo);
-
-            RE::bhkPickData pickData{};
-            pickData.rayInput.from = position;
-            pickData.rayInput.to = position - RE::hkVector4{0.0f, 0.0f, 0.5f, 0.0f};
-            pickData.rayInput.enableShapeCollectionFilter = false;
-            pickData.rayInput.filterInfo = collisionFilterInfo;
-            pickData.rayOutput.hitFraction = 1.0f;
-            pickData.rayOutput.extraInfo = -1;
-            pickData.rayOutput.shapeKeys[0] = RE::HK_INVALID_SHAPE_KEY;
-            pickData.rayOutput.rootCollidable = nullptr;
-
-            world->PickObject(pickData);
-
-            if (pickData.rayOutput.rootCollidable) {
-                gravity = gravity * 4.0f;
-                if (pickData.rayOutput.normal.quad.m128_f32[2] < std::bit_cast<float>(a_characterController->maxSlope)) {
-                    a_characterController->flags.set(RE::CHARACTER_FLAGS::kAllowJumpNoContact); // 0x10
-                }
-            }
-            else {
-                a_characterController->outVelocity.quad.m128_f32[2] = 0.0f;
-                a_characterController->wantState = RE::hkpCharacterStateType::kInAir;
-                a_characterController->fallStartHeight = position.quad.m128_f32[2] * 69.99125f;
-                _SetWantedState(a_characterController);
-
-                RE::hkpCharacterStateType stateType = a_characterController->context.currentState;
-                auto* characterState = static_cast<RE::bhkCharacterState*>(
-                    a_characterController->context.stateManager->registeredState[stateType]
-                    );
-                REL::Relocation<void(RE::bhkCharacterState*, RE::bhkCharacterController*)>(
-                    (*reinterpret_cast<uintptr_t**>(characterState))[0x08]
-                )(characterState, a_characterController);
                 return;
             }
         }
 
+        // 32703 already zero-initializes a_startTranslation and a_endTranslation before +0x293
+        if (a_this->translationSegCount > static_cast<uint32_t>(a_this->IsTranslationDataAligned())) {
+            _ProcessTranslationData(&a_this->translationDataPtr, a_startTime, a_startTranslation);
+            _ProcessTranslationData(&a_this->translationDataPtr, a_endTime, a_endTranslation);
+        }
+    }
+
+    void Hook_MotionDataContainer::ProcessRotationData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_startTime, float a_endTime, RE::NiQuaternion& a_startRotation, RE::NiQuaternion& a_endRotation, const RE::BSFixedString* a_clipName, const RE::BSAnimationGraphManager* a_animationGraphManager) {
+        auto* characterClipAnimMotionMap = AnimationMotionRevolution::CharacterClipAnimMotionMap::GetSingleton();
+        if (!characterClipAnimMotionMap->Empty()) {
+            const RE::hkbCharacter* hkbCharacter = AnimationMotionRevolution::GethkbCharacter(a_animationGraphManager);
+
+            RE::BSReadLockGuard lockguard(characterClipAnimMotionMap->lock);
+            AnimationMotionRevolution::AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, *a_clipName);
+
+            if (animMotionData && !animMotionData->rotationList.empty()) {
+                a_startRotation = animMotionData->EvaluateRotation(a_startTime);
+                a_endRotation = animMotionData->EvaluateRotation(a_endTime);
+                return;
+            }
+        }
+
+        // 32703 already identity-initializes a_startRotation and a_endRotation before +0x35C
+        if (a_this->rotationSegCount > static_cast<uint32_t>(a_this->IsRotationDataAligned())) {
+            _ProcessRotationData(&a_this->rotationDataPtr, a_startTime, a_startRotation);
+            _ProcessRotationData(&a_this->rotationDataPtr, a_endTime, a_endRotation);
+        }
+    }
+
+    RE::hkpCharacterStateType Hook_bhkCharacterController::GetCharacterState(RE::hkpCharacterContext* a_context) {
+        return AnimationMotionRevolution::ActiveZMotionTracker::Contains(a_context)
+            ? RE::hkpCharacterStateType::kSwimming      // Spoof kSwimming so UpdateStateAndMovement skips zeroing Z velocity
+            : a_context->currentState;
+    }
+
+    void Hook_bhkCharacterController::ClearZMotion(const RE::hkpCharacterContext* a_context) {
+        AnimationMotionRevolution::ActiveZMotionTracker::Remove(a_context);
+    }
+
+    // Ensure destroyed controllers never leave dangling context pointers in ActiveZMotionTracker
+    void Hook_bhkCharacterControllerDtor::DestroyContext(RE::hkpCharacterContext* a_context) {
+        AnimationMotionRevolution::ActiveZMotionTracker::Remove(a_context);
+        _DestroyContext(a_context);
+    }
+
+    void Hook_bhkCharacterStateOnGround::SimulateStatePhysics(RE::bhkCharacterStateOnGround* a_this, RE::bhkCharacterController* a_characterController) {
+        if (!AnimationMotionRevolution::ActiveZMotionTracker::Contains(&a_characterController->context)) [[likely]] {
+            _SimulateStatePhysics(a_this, a_characterController);
+            return;
+        }
+
+        // Mirrors the kChaseBip branch of vanilla bhkCharacterStateOnGround::SimulateStatePhysics
+        // preserving Z velocity while skipping ground raycast, gravity, and slope projection.
+        auto& unk31E = *REX::ADJUST_POINTER<uint8_t>(a_characterController, 0x31E);
         if (unk31E != 0) {
-            RE::hkVector4 curPos{};
-            a_characterController->GetPosition(curPos, true);
-            if ((curPos - a_characterController->pushDelta).SqrLength3() > 0.9144f * 0.9144f ||
+            RE::hkVector4 currentPosition{};
+            a_characterController->GetPosition(currentPosition, true);
+            if ((currentPosition - a_characterController->pushDelta).SqrLength3() > 0.9144f * 0.9144f ||
                 a_characterController->wantState != RE::hkpCharacterStateType::kTotal) {
                 unk31E = 0;
             }
         }
 
-        const float prevOutVelZ = a_characterController->outVelocity.quad.m128_f32[2];
-        const bool keepVerticalVel = (a_this->unk10 == 0) || a_characterController->flags.any(RE::CHARACTER_FLAGS::kChaseBip);
-
+        // Vanilla swaps X and Y components of velocityMod and zeroes W before passing to CalculateMovement
         RE::hkVector4 desiredVelocity = a_characterController->velocityMod;
         desiredVelocity.quad.m128_f32[0] = a_characterController->velocityMod.quad.m128_f32[1];
         desiredVelocity.quad.m128_f32[1] = a_characterController->velocityMod.quad.m128_f32[0];
-        if (!keepVerticalVel) {
-            desiredVelocity.quad.m128_f32[2] = 0.0f;
-        }
         desiredVelocity.quad.m128_f32[3] = 0.0f;
 
-        AnimationMotionRevolution::hkpMovementUtilInput movementUtil{};
-        movementUtil.forward = a_characterController->forwardVec;
-        movementUtil.up = RE::hkVector4{0.0f, 0.0f, 1.0f, 0.0f};
-        movementUtil.surfaceNormal = a_characterController->supportNorm;
-        movementUtil.currentVelocity = a_characterController->outVelocity;
-        movementUtil.desiredVelocity = desiredVelocity;
-        movementUtil.surfaceVelocity = a_characterController->surfaceInfo.surfaceVelocity;
-        movementUtil.gain = 1.0f;
-        movementUtil.maxVelocityDelta = 500.0f;
+        const RE::hkVector4 upVector{0.0f, 0.0f, 1.0f, 0.0f};
+        AnimationMotionRevolution::hkpMovementUtilInput movementInput{};
+        movementInput.forward = a_characterController->forwardVec;
+        movementInput.up = upVector;
+        movementInput.surfaceNormal = upVector;
+        movementInput.currentVelocity = a_characterController->outVelocity;
+        movementInput.desiredVelocity = desiredVelocity;
+        movementInput.surfaceVelocity = a_characterController->surfaceInfo.surfaceVelocity;
+        movementInput.gain = 1.0f;
+        movementInput.maxVelocityDelta = 500.0f;
 
-        _CalculateMovement(movementUtil, a_characterController->outVelocity);
-
-        if (!keepVerticalVel) {
-            a_characterController->outVelocity.quad.m128_f32[2] = prevOutVelZ;
-            a_characterController->outVelocity = a_characterController->outVelocity + (gravity * a_characterController->stepInfo.deltaTime);
-        }
-
+        _CalculateMovement(movementInput, a_characterController->outVelocity);
         _ApplyPushVelocity(a_characterController);
 
         if (a_characterController->wantState != RE::hkpCharacterStateType::kTotal &&
@@ -279,26 +233,56 @@ namespace Hooks {
                 a_characterController->flags.all(RE::CHARACTER_FLAGS::kCanJump))) {
             _SetWantedState(a_characterController);
         }
+    }
 
-        RE::hkVector4 relVel = a_characterController->outVelocity - a_characterController->surfaceInfo.surfaceVelocity;
-        float vx = relVel.quad.m128_f32[0];
-        float vy = relVel.quad.m128_f32[1];
-        float vz = relVel.quad.m128_f32[2];
-
-        if (a_this->unk10 != 0 && vz > 0.001f) {
-            const float nx = a_characterController->supportNorm.quad.m128_f32[0];
-            const float ny = a_characterController->supportNorm.quad.m128_f32[1];
-            const float nz = a_characterController->supportNorm.quad.m128_f32[2];
-
-            if (std::abs(nz) > std::numeric_limits<float>::epsilon()) {
-                const float invNz = 1.0f / nz;
-                vx = (nz * vx - nx * vz) * invNz;
-                vy = (nz * vy - ny * vz) * invNz;
-                vz = 0.0f;
-                relVel = RE::hkVector4{vx, vy, vz, 0.0f};
-            }
+    void Hook_bhkCharacterStateInAir::SimulateStatePhysics(RE::bhkCharacterStateInAir* a_this, RE::bhkCharacterController* a_characterController) {
+        if (!AnimationMotionRevolution::ActiveZMotionTracker::Contains(&a_characterController->context)) [[likely]] {
+            _SimulateStatePhysics(a_this, a_characterController);
+            return;
         }
 
-        a_characterController->outVelocity = relVel + a_characterController->surfaceInfo.surfaceVelocity;
+        // Allow landing transition when supported and not moving upward
+        if (a_characterController->flags.all(RE::CHARACTER_FLAGS::kSupport) &&
+            a_characterController->velocityMod.quad.m128_f32[2] <= 0.0f) {
+            a_characterController->flags.set(RE::CHARACTER_FLAGS::kHitDamage);
+            a_characterController->wantState = RE::hkpCharacterStateType::kOnGround;
+        }
+
+        // 78275 resets wantState to kTotal after SimulateStatePhysics returns
+        if (a_characterController->wantState != RE::hkpCharacterStateType::kTotal &&
+            a_characterController->wantState != RE::hkpCharacterStateType::kJumping) {
+            a_characterController->fallTime = 0.0f;
+            _SetWantedState(a_characterController);
+            return;
+        }
+
+        // Preserve Z velocity with full gain while skipping gravity and fallTime accumulation
+        RE::hkVector4 desiredVelocity = a_characterController->velocityMod;
+        desiredVelocity.quad.m128_f32[0] = a_characterController->velocityMod.quad.m128_f32[1];
+        desiredVelocity.quad.m128_f32[1] = a_characterController->velocityMod.quad.m128_f32[0];
+        desiredVelocity.quad.m128_f32[3] = 0.0f;
+
+        const RE::hkVector4 upVector{0.0f, 0.0f, 1.0f, 0.0f};
+        AnimationMotionRevolution::hkpMovementUtilInput movementInput{};
+        movementInput.forward = a_characterController->forwardVec;
+        movementInput.up = upVector;
+        movementInput.surfaceNormal = upVector;
+        movementInput.currentVelocity = a_characterController->outVelocity;
+        movementInput.desiredVelocity = desiredVelocity;
+        movementInput.surfaceVelocity = a_characterController->surfaceInfo.surfaceVelocity;
+        movementInput.gain = 1.0f;
+        movementInput.maxVelocityDelta = 500.0f;
+
+        _CalculateMovement(movementInput, a_characterController->outVelocity);
+
+        // Reset fallStartHeight when actively thrusting upward (e.g. air jump), otherwise track peak height like vanilla
+        RE::hkVector4 currentPosition{};
+        a_characterController->GetPosition(currentPosition, true);
+        const float currentHeight = currentPosition.quad.m128_f32[2] * 69.99125f;
+        if (a_characterController->velocityMod.quad.m128_f32[2] > 0.0f ||
+            currentHeight > a_characterController->fallStartHeight) {
+            a_characterController->fallStartHeight = currentHeight;
+        }
+        a_characterController->fallTime = 0.0f;
     }
 }
