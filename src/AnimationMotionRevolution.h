@@ -2,24 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
-#include <functional>
-#include <map>
-#include <string>
+#include <cmath>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace AnimationMotionRevolution {
-    template <typename T>
-    struct Motion {
-        float time;
-        T delta;
-    };
-
-    using Translation = Motion<RE::NiPoint3>;
-    using Rotation = Motion<float>;
-
     struct hkbContext {
         RE::hkbCharacter* character;               // 00
     };
@@ -54,88 +43,130 @@ namespace AnimationMotionRevolution {
         }
     };
 
-    // Stores parsed custom motion keyframes and active reference count for a single bound animation
-    class AnimMotionData {
-    public:
-        AnimMotionData() = default;
+    template <typename T>
+    struct MotionTrack {
+        struct Keyframe {
+            float time;
+            T     delta;
+        };
 
-        explicit AnimMotionData(const RE::hkaAnimation* a_animation) :
-            animation{a_animation} {
+        void Add(float a_time, const T& a_delta) {
+            if (keys.empty()) {
+                keys.reserve(8);
+            }
+            keys.push_back(Keyframe{a_time, a_delta});
         }
 
-        void Add(const Translation* a_translation) {
-            translationList.push_back(*a_translation);
-        }
-
-        void Add(const Rotation* a_rotation) {
-            rotationList.push_back(*a_rotation);
+        void Sort() {
+            if (keys.size() > 1 && !std::ranges::is_sorted(keys, {}, &Keyframe::time)) {
+                std::ranges::stable_sort(keys, {}, &Keyframe::time);
+            }
         }
 
         [[nodiscard]] bool Empty() const noexcept {
-            return translationList.empty() && rotationList.empty();
+            return keys.empty();
         }
 
-        void SortListsByTime() {
-            std::ranges::stable_sort(translationList, {}, &Translation::time);
-            std::ranges::stable_sort(rotationList, {}, &Rotation::time);
+        [[nodiscard]] float EndTime() const noexcept {
+            return std::max(0.0f, keys.back().time);
         }
 
-        [[nodiscard]] float GetTranslationEndTime() const noexcept {
-            return translationList.empty() ? 0.0f : std::max(0.0f, translationList.back().time);
+        [[nodiscard]] T Evaluate(float a_motionTime) const noexcept;
+
+        std::vector<Keyframe> keys;
+    };
+
+    // Stores parsed custom motion keyframes and active reference count for a single bound animation
+    struct AnimMotionData {
+        const RE::hkaAnimation*   animation = nullptr;
+        MotionTrack<RE::NiPoint3> translation;
+        MotionTrack<float>        rotation;
+        int32_t                   activeCount = 1;
+
+        [[nodiscard]] bool Empty() const noexcept {
+            return translation.Empty() && rotation.Empty();
         }
 
-        [[nodiscard]] RE::NiPoint3 EvaluateTranslation(float a_motionTime) const noexcept;
-        [[nodiscard]] RE::NiQuaternion EvaluateRotation(float a_motionTime) const noexcept;
-
-        const RE::hkaAnimation* animation = nullptr;
-        std::vector<Translation> translationList;
-        std::vector<Rotation> rotationList;
-        int32_t activeCount = 1;
+        void Sort() {
+            translation.Sort();
+            rotation.Sort();
+        }
     };
 
     // Container for each character instance that is playing an animation with custom motion data
     class CharacterClipAnimMotionMap {
     public:
         static CharacterClipAnimMotionMap* GetSingleton() {
-            static CharacterClipAnimMotionMap singleton;
-            return &singleton;
+            // Intentionally leaked so ~BSFixedString() never touches BSStringPool after game shutdown
+            static auto* singleton = new CharacterClipAnimMotionMap();
+            return singleton;
         }
 
         [[nodiscard]] bool Empty() const noexcept {
             return count.load(std::memory_order_acquire) == 0;
         }
 
-        template <typename StringT>
-        void Add(const RE::hkbCharacter* a_hkbCharacter, const StringT& a_clipName, AnimMotionData a_animMotionData) {
-            try {
-                auto& clipMap = data[a_hkbCharacter];
-                clipMap.insert_or_assign(a_clipName.c_str(), std::move(a_animMotionData));
-                count.store(static_cast<uint32_t>(data.size()), std::memory_order_release);
-            }
-            catch (...) {
-            }
-        }
-
-        template <typename StringT>
-        AnimMotionData* Get(const RE::hkbCharacter* a_hkbCharacter, const StringT& a_clipName) {
-            if (auto characterIterator = data.find(a_hkbCharacter); characterIterator != data.end()) {
-                if (auto clipIterator = characterIterator->second.find(std::string_view{a_clipName.c_str()}); clipIterator != characterIterator->second.end()) {
-                    return &clipIterator->second;
+        [[nodiscard]] const AnimMotionData* Get(const RE::hkbCharacter* a_hkbCharacter, const RE::BSFixedString& a_clipName) const noexcept {
+            if (const auto characterIterator = data.find(a_hkbCharacter); characterIterator != data.end()) {
+                for (const auto& entry : characterIterator->second) {
+                    if (entry.name == a_clipName) {
+                        return &entry.data;
+                    }
                 }
             }
             return nullptr;
         }
 
-        template <typename StringT>
-        void Remove(const RE::hkbCharacter* a_hkbCharacter, const StringT& a_clipName) {
-            if (auto characterIterator = data.find(a_hkbCharacter); characterIterator != data.end()) {
-                if (auto clipIterator = characterIterator->second.find(std::string_view{a_clipName.c_str()}); clipIterator != characterIterator->second.end()) {
-                    if (characterIterator->second.size() == 1) {
-                        data.erase(characterIterator);
-                        count.store(static_cast<uint32_t>(data.size()), std::memory_order_release);
+        [[nodiscard]] AnimMotionData* Get(const RE::hkbCharacter* a_hkbCharacter, const char* a_clipName) noexcept {
+            if (const auto characterIterator = data.find(a_hkbCharacter); characterIterator != data.end()) {
+                const std::string_view clipName{a_clipName};
+                for (auto& entry : characterIterator->second) {
+                    if (entry.name == clipName) {
+                        return &entry.data;
                     }
-                    else {
-                        characterIterator->second.erase(clipIterator);
+                }
+            }
+            return nullptr;
+        }
+
+        void AddOrIncrement(const RE::hkbCharacter* a_hkbCharacter, const char* a_clipName, AnimMotionData&& a_animMotionData) {
+            auto [characterIterator, inserted] = data.try_emplace(a_hkbCharacter);
+            auto& entries = characterIterator->second;
+            if (!inserted) {
+                const std::string_view clipName{a_clipName};
+                for (auto& entry : entries) {
+                    if (entry.name == clipName) {
+                        if (entry.data.animation == a_animMotionData.animation) {
+                            ++entry.data.activeCount;
+                        }
+                        else {
+                            entry.data = std::move(a_animMotionData);
+                        }
+                        return;
+                    }
+                }
+            }
+            else {
+                entries.reserve(4);
+            }
+
+            entries.push_back(ClipEntry{RE::BSFixedString(a_clipName), std::move(a_animMotionData)});
+            if (inserted) {
+                count.store(static_cast<uint32_t>(data.size()), std::memory_order_release);
+            }
+        }
+
+        void Remove(const RE::hkbCharacter* a_hkbCharacter, const char* a_clipName, const RE::hkaAnimation* a_animation, bool a_decrement = true) {
+            if (const auto characterIterator = data.find(a_hkbCharacter); characterIterator != data.end()) {
+                const std::string_view clipName{a_clipName};
+                auto& entries = characterIterator->second;
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    auto& entry = entries[i];
+                    if (entry.name == clipName && entry.data.animation == a_animation) {
+                        if (!a_decrement || --entry.data.activeCount <= 0) {
+                            EraseEntry(characterIterator, i);
+                        }
+                        return;
                     }
                 }
             }
@@ -150,21 +181,39 @@ namespace AnimationMotionRevolution {
         mutable RE::BSReadWriteLock lock;
 
     private:
+        struct ClipEntry {
+            RE::BSFixedString name;
+            AnimMotionData data;
+        };
+
+        using MapType = std::unordered_map<const RE::hkbCharacter*, std::vector<ClipEntry>>;
+
+        void EraseEntry(MapType::iterator a_characterIterator, size_t a_index) {
+            auto& entries = a_characterIterator->second;
+            if (entries.size() == 1) {
+                data.erase(a_characterIterator);
+                count.store(static_cast<uint32_t>(data.size()), std::memory_order_release);
+            }
+            else {
+                if (a_index + 1 < entries.size()) {
+                    entries[a_index] = std::move(entries.back());
+                }
+                entries.pop_back();
+            }
+        }
+
         std::atomic<uint32_t> count{0};
-        std::map<const RE::hkbCharacter*, std::map<std::string, AnimMotionData, std::less<>>> data;
+        MapType data;
     };
 
     class ActiveZMotionTracker {
     public:
         static void Add(const RE::hkpCharacterContext* a_context) {
-            if (count.load(std::memory_order_acquire) != 0) {
-                RE::BSReadLockGuard lockguard(lock);
-                if (std::ranges::find(contexts, a_context) != contexts.end()) {
-                    return;
-                }
-            }
             RE::BSWriteLockGuard lockguard(lock);
             if (std::ranges::find(contexts, a_context) == contexts.end()) {
+                if (contexts.empty()) {
+                    contexts.reserve(16);
+                }
                 contexts.push_back(a_context);
                 count.store(static_cast<uint32_t>(contexts.size()), std::memory_order_release);
             }
@@ -181,8 +230,8 @@ namespace AnimationMotionRevolution {
                 }
             }
             RE::BSWriteLockGuard lockguard(lock);
-            if (auto it = std::ranges::find(contexts, a_context); it != contexts.end()) {
-                *it = contexts.back();
+            if (auto contextIterator = std::ranges::find(contexts, a_context); contextIterator != contexts.end()) {
+                *contextIterator = contexts.back();
                 contexts.pop_back();
                 count.store(static_cast<uint32_t>(contexts.size()), std::memory_order_release);
             }
@@ -208,7 +257,19 @@ namespace AnimationMotionRevolution {
         static inline std::vector<const RE::hkpCharacterContext*> contexts;
     };
 
-    std::variant<std::monostate, Translation, Rotation> ParseAnnotation(const RE::hkaAnnotationTrack::Annotation& a_annotation);
-    const RE::hkaAnimation* GetBoundAnimation(const RE::hkbClipGenerator* a_this) noexcept;
-    const RE::hkbCharacter* GethkbCharacter(const RE::BSAnimationGraphManager* a_animationGraphManager) noexcept;
+    AnimMotionData ParseAnnotations(const RE::hkaAnimation* a_animation);
+
+    // Reconstructs the Z-axis rotation quaternion (w, x, y, z) from half-yaw
+    [[nodiscard]] inline RE::NiQuaternion MakeYawQuaternion(float a_halfYaw) noexcept {
+        return RE::NiQuaternion{std::cos(a_halfYaw), 0.0f, 0.0f, std::sin(a_halfYaw)};
+    }
+
+    [[nodiscard]] inline const RE::hkaAnimation* GetBoundAnimation(const RE::hkbClipGenerator* a_this) noexcept {
+        return a_this->binding ? a_this->binding->animation.get() : nullptr;
+    }
+
+    // Caller already validates animGraph and activeGraph before entering the clip loop
+    [[nodiscard]] inline const RE::hkbCharacter* GethkbCharacter(const RE::BSAnimationGraphManager* a_animationGraphManager) noexcept {
+        return &a_animationGraphManager->graphs[a_animationGraphManager->activeGraph]->characterInstance;
+    }
 }

@@ -1,86 +1,104 @@
 #include "AnimationMotionRevolution.h"
 #include <charconv>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <numbers>
 
 namespace AnimationMotionRevolution {
+    template <typename T>
+    [[nodiscard]] constexpr T LinearInterpolate(const T& a_previousDelta, const T& a_currentDelta, float a_progress) noexcept;
+
+    template <>
+    [[nodiscard]] constexpr RE::NiPoint3 LinearInterpolate<RE::NiPoint3>(const RE::NiPoint3& a_previousDelta, const RE::NiPoint3& a_currentDelta, float a_progress) noexcept {
+        const float inverseProgress = 1.0f - a_progress;
+        return RE::NiPoint3{
+            a_currentDelta.x * a_progress + a_previousDelta.x * inverseProgress,
+            a_currentDelta.y * a_progress + a_previousDelta.y * inverseProgress,
+            a_currentDelta.z * a_progress + a_previousDelta.z * inverseProgress
+        };
+    }
+
+    template <>
+    [[nodiscard]] constexpr float LinearInterpolate<float>(const float& a_previousDelta, const float& a_currentDelta, float a_progress) noexcept {
+        return a_currentDelta * a_progress + a_previousDelta * (1.0f - a_progress);
+    }
+
     // Piecewise-linear interpolation over sorted keyframes, clamped to [0, endMotionTime].
     template <typename T>
-    [[nodiscard]] static T EvaluateMotion(const std::vector<Motion<T>>& a_motionList, float a_motionTime) noexcept {
-        const float endMotionTime = std::max(0.0f, a_motionList.back().time);
-        const float currentMotionTime = std::clamp(a_motionTime, 0.0f, endMotionTime);
+    T MotionTrack<T>::Evaluate(float a_motionTime) const noexcept {
+        const float endMotionTime = EndTime();
+        if (a_motionTime >= endMotionTime) {
+            return keys.back().delta;
+        }
+        const float currentMotionTime = std::max(0.0f, a_motionTime);
 
-        for (size_t i = 0; i < a_motionList.size(); ++i) {
-            const float currentSegmentTime = a_motionList[i].time;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const float currentSegmentTime = keys[i].time;
             if (currentMotionTime <= currentSegmentTime) {
-                const float previousSegmentTime = i ? a_motionList[i - 1].time : 0.0f;
+                const float previousSegmentTime = i ? keys[i - 1].time : 0.0f;
                 const float segmentDuration = currentSegmentTime - previousSegmentTime;
                 const float segmentProgress = (segmentDuration > std::numeric_limits<float>::epsilon())
                     ? (currentMotionTime - previousSegmentTime) / segmentDuration
                     : 1.0f;
 
-                const T& currentDelta = a_motionList[i].delta;
-                const T previousDelta = i ? a_motionList[i - 1].delta : T{};
-                return currentDelta * segmentProgress + previousDelta * (1.0f - segmentProgress);
+                const T& currentDelta = keys[i].delta;
+                const T previousDelta = i ? keys[i - 1].delta : T{};
+                return LinearInterpolate(previousDelta, currentDelta, segmentProgress);
             }
         }
 
-        return a_motionList.back().delta;
+        return keys.back().delta;
     }
 
-    RE::NiPoint3 AnimMotionData::EvaluateTranslation(float a_motionTime) const noexcept {
-        return EvaluateMotion(translationList, a_motionTime);
-    }
-
-    // Reconstructs the Z-axis rotation quaternion (w, x, y, z) from linearly interpolated half-yaw
-    RE::NiQuaternion AnimMotionData::EvaluateRotation(float a_motionTime) const noexcept {
-        const float halfYaw = EvaluateMotion(rotationList, a_motionTime);
-        return RE::NiQuaternion{std::cos(halfYaw), 0.0f, 0.0f, std::sin(halfYaw)};
-    }
+    template RE::NiPoint3 MotionTrack<RE::NiPoint3>::Evaluate(float a_motionTime) const noexcept;
+    template float MotionTrack<float>::Evaluate(float a_motionTime) const noexcept;
 
     // Extracts custom translation/rotation data from animation annotations
-    std::variant<std::monostate, Translation, Rotation> ParseAnnotation(const RE::hkaAnnotationTrack::Annotation& a_annotation) {
-        const char* rawText = a_annotation.text.c_str();
-        if (rawText[0] != 'a') {
-            return {};
+    AnimMotionData ParseAnnotations(const RE::hkaAnimation* a_animation) {
+        AnimMotionData parsedMotionData{.animation = a_animation};
+        if (!a_animation) {
+            return parsedMotionData;
         }
 
         constexpr std::string_view animmotionPrefix = "animmotion ";
         constexpr std::string_view animrotationPrefix = "animrotation ";
 
-        if (std::strncmp(rawText, animmotionPrefix.data(), animmotionPrefix.size()) == 0) {
-            const char* currentPosition = rawText + animmotionPrefix.size();
-            const char* endPosition = currentPosition + std::strlen(currentPosition);
+        for (const RE::hkaAnnotationTrack& annotationTrack : a_animation->annotationTracks) {
+            for (const RE::hkaAnnotationTrack::Annotation& annotation : annotationTrack.annotations) {
+                const char* rawText = annotation.text.c_str();
+                if (rawText[0] != 'a') {
+                    continue;
+                }
 
-            RE::NiPoint3 translation{};
-            auto xResult = std::from_chars(currentPosition, endPosition, translation.x);
-            auto yResult = std::from_chars(xResult.ptr + 1, endPosition, translation.y);
-            std::from_chars(yResult.ptr + 1, endPosition, translation.z);
+                if (std::strncmp(rawText, animmotionPrefix.data(), animmotionPrefix.size()) == 0) {
+                    const char* currentPosition = rawText + animmotionPrefix.size();
+                    const char* endPosition = currentPosition + std::strlen(currentPosition);
 
-            return Translation{a_annotation.time, translation};
+                    RE::NiPoint3 translation{};
+                    auto xResult = std::from_chars(currentPosition, endPosition, translation.x);
+                    auto yResult = std::from_chars(xResult.ptr + 1, endPosition, translation.y);
+                    std::from_chars(yResult.ptr + 1, endPosition, translation.z);
+
+                    parsedMotionData.translation.Add(annotation.time, translation);
+                }
+                else if (std::strncmp(rawText, animrotationPrefix.data(), animrotationPrefix.size()) == 0) {
+                    const char* currentPosition = rawText + animrotationPrefix.size();
+                    const char* endPosition = currentPosition + std::strlen(currentPosition);
+
+                    float yawDegrees = 0.0f;
+                    std::from_chars(currentPosition, endPosition, yawDegrees);
+
+                    const float halfYaw = yawDegrees * (std::numbers::pi_v<float> / 360.0f);
+                    parsedMotionData.rotation.Add(annotation.time, halfYaw);
+                }
+            }
+
+            if (!parsedMotionData.Empty()) {
+                parsedMotionData.Sort();
+                break;      // AMR support only for annotations in the same track, quit the loop when found
+            }
         }
-        else if (std::strncmp(rawText, animrotationPrefix.data(), animrotationPrefix.size()) == 0) {
-            const char* currentPosition = rawText + animrotationPrefix.size();
-            const char* endPosition = currentPosition + std::strlen(currentPosition);
 
-            float yawDegrees = 0.0f;
-            std::from_chars(currentPosition, endPosition, yawDegrees);
-
-            const float halfYaw = yawDegrees * (std::numbers::pi_v<float> / 360.0f);
-            return Rotation{a_annotation.time, halfYaw};
-        }
-
-        return {};
-    }
-
-    const RE::hkaAnimation* GetBoundAnimation(const RE::hkbClipGenerator* a_this) noexcept {
-        return a_this->binding ? a_this->binding->animation.get() : nullptr;
-    }
-
-    // Caller already validates animGraph and activeGraph before entering the clip loop
-    const RE::hkbCharacter* GethkbCharacter(const RE::BSAnimationGraphManager* a_animationGraphManager) noexcept {
-        return &a_animationGraphManager->graphs[a_animationGraphManager->activeGraph]->characterInstance;
+        return parsedMotionData;
     }
 }

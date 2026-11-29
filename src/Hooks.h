@@ -96,52 +96,29 @@ namespace Hooks {
         static inline REL::Relocation<void(const RE::hkbClipGenerator*)> _ResetIgnoreStartTime;
     };
 
-    struct ProcessTranslationPair : Xbyak::CodeGenerator {
-        ProcessTranslationPair(uintptr_t a_hookAddress, uintptr_t a_returnAddress) {
+    struct ProcessMotionPair : Xbyak::CodeGenerator {
+        ProcessMotionPair(uintptr_t a_hookAddress, uintptr_t a_returnAddress) {
             Xbyak::Label hookLabel;
             Xbyak::Label returnLabel;
 
-            // rcx = MotionDataContainer*, xmm1 = startTime
+            // At 32703 + 0x293: rcx = MotionDataContainer*, xmm1 = startTime
             movss(xmm2, ptr[rbx]);          // endTime
-            lea(r9, ptr[rsp + 0x60]);       // startTranslation (local_158)
-            lea(rax, ptr[rsp + 0x30]);      // endTranslation (local_188)
+            movss(xmm3, ptr[rbx - 0x4]);    // blendWeight
+            lea(rax, ptr[rsp + 0x30]);      // outDeltaTranslation (local_188)
+            lea(r8, ptr[rsp + 0x50]);       // startRotation (local_168)
+            lea(r9, ptr[rbp - 0x60]);       // endRotation (local_118)
             lea(rdx, ptr[rbx - 0x14]);      // clipName (BSFixedString*)
             mov(r10, ptr[rbp + 0xC0]);      // animationGraphManager (local_res8)
 
-            sub(rsp, 0x40);
-            mov(ptr[rsp + 0x20], rax);      // endTranslation
-            mov(ptr[rsp + 0x28], rdx);      // clipName
-            mov(ptr[rsp + 0x30], r13);      // r13 = Character*
-            mov(ptr[rsp + 0x38], r10);      // animationGraphManager
+            sub(rsp, 0x50);
+            mov(ptr[rsp + 0x20], rax);      // outDeltaTranslation
+            mov(ptr[rsp + 0x28], r8);       // startRotation
+            mov(ptr[rsp + 0x30], r9);       // endRotation
+            mov(ptr[rsp + 0x38], rdx);      // clipName
+            mov(ptr[rsp + 0x40], r13);      // r13 = Character*
+            mov(ptr[rsp + 0x48], r10);      // animationGraphManager
             call(ptr[rip + hookLabel]);
-            add(rsp, 0x40);
-
-            jmp(ptr[rip + returnLabel]);
-
-            L(hookLabel), dq(a_hookAddress);
-            L(returnLabel), dq(a_returnAddress);
-            ready();
-        }
-    };
-
-    struct ProcessRotationPair : Xbyak::CodeGenerator {
-        ProcessRotationPair(uintptr_t a_hookAddress, uintptr_t a_returnAddress) {
-            Xbyak::Label hookLabel;
-            Xbyak::Label returnLabel;
-
-            // rcx = MotionDataContainer*, xmm1 = startTime, r8 = &startRotation (local_168)
-            movss(xmm2, ptr[rbx]);          // endTime
-            mov(r9, r8);                    // startRotation (local_168)
-            lea(rax, ptr[rbp - 0x60]);      // endRotation (local_118)
-            lea(rdx, ptr[rbx - 0x14]);      // clipName (BSFixedString*)
-            mov(r10, ptr[rbp + 0xC0]);      // animationGraphManager (local_res8)
-
-            sub(rsp, 0x40);
-            mov(ptr[rsp + 0x20], rax);      // endRotation
-            mov(ptr[rsp + 0x28], rdx);      // clipName
-            mov(ptr[rsp + 0x30], r10);      // animationGraphManager
-            call(ptr[rip + hookLabel]);
-            add(rsp, 0x40);
+            add(rsp, 0x50);
 
             jmp(ptr[rip + returnLabel]);
 
@@ -154,12 +131,10 @@ namespace Hooks {
     class Hook_MotionDataContainer {
     public:
         static inline void Install() {
-            REL::GetTrampoline().write_jmp<5>(REL::ID(32703).address() + 0x293, REL::GetTrampoline().allocate(ProcessTranslationPair((uintptr_t)ProcessTranslationData, REL::ID(32703).address() + 0x2AF)));
-            REL::GetTrampoline().write_jmp<5>(REL::ID(32703).address() + 0x35C, REL::GetTrampoline().allocate(ProcessRotationPair((uintptr_t)ProcessRotationData, REL::ID(32703).address() + 0x372)));
+            REL::GetTrampoline().write_jmp<5>(REL::ID(32703).address() + 0x293, REL::GetTrampoline().allocate(ProcessMotionPair((uintptr_t)ProcessMotionData, REL::ID(32703).address() + 0x372)));
         }
     private:
-        static void ProcessTranslationData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_startTime, float a_endTime, RE::NiPoint3& a_startTranslation, RE::NiPoint3& a_endTranslation, const RE::BSFixedString* a_clipName, RE::Character* a_character, const RE::BSAnimationGraphManager* a_animationGraphManager);
-        static void ProcessRotationData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_startTime, float a_endTime, RE::NiQuaternion& a_startRotation, RE::NiQuaternion& a_endRotation, const RE::BSFixedString* a_clipName, const RE::BSAnimationGraphManager* a_animationGraphManager);
+        static void ProcessMotionData(AnimationMotionRevolution::MotionDataContainer* a_this, float a_startTime, float a_endTime, float a_blendWeight, RE::NiPoint3& a_outDeltaTranslation, RE::NiQuaternion& a_startRotation, RE::NiQuaternion& a_endRotation, const RE::BSFixedString* a_clipName, RE::Character* a_character, const RE::BSAnimationGraphManager* a_animationGraphManager);
         static inline REL::Relocation<void(uintptr_t*, float, RE::NiPoint3&)> _ProcessTranslationData{REL::ID(32582)};
         static inline REL::Relocation<void(uintptr_t*, float, RE::NiQuaternion&)> _ProcessRotationData{REL::ID(32583)};
     };
