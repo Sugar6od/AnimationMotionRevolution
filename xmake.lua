@@ -14,6 +14,7 @@ set_warnings("allextra")
 -- add common rules
 add_rules("mode.release", "mode.debug", "mode.releasedbg")
 add_rules("plugin.vsxmake.autoupdate")
+
 if is_mode("release") then
     set_policy("build.optimization.lto", true)
 end
