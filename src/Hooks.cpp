@@ -230,14 +230,18 @@ namespace Hooks {
             a_characterController->wantState = RE::hkpCharacterStateType::kOnGround;
         }
 
-        // 78275 resets wantState to kTotal after SimulateStatePhysics returns
-        if (a_characterController->wantState != RE::hkpCharacterStateType::kTotal && a_characterController->wantState != RE::hkpCharacterStateType::kJumping) {
-            a_characterController->fallTime = 0.0f;
-            _SetWantedState(a_characterController);
-            return;
+        if (a_characterController->wantState != RE::hkpCharacterStateType::kTotal) {
+            if (a_characterController->wantState == RE::hkpCharacterStateType::kJumping) {
+                a_characterController->wantState = RE::hkpCharacterStateType::kTotal;
+            }
+            else {
+                a_characterController->fallTime = 0.0f;
+                _SetWantedState(a_characterController);
+                return;
+            }
         }
 
-        // Preserve Z velocity with full gain while skipping gravity and fallTime accumulation
+        // Preserve Z velocity with full gain while skip vanilla gravity and reset fallTime
         const __m128 velocityMod = a_characterController->velocityMod.quad;
         const __m128 swappedVelocity = _mm_shuffle_ps(velocityMod, velocityMod, _MM_SHUFFLE(3, 2, 0, 1));
         const __m128 zeroWMask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
@@ -256,14 +260,15 @@ namespace Hooks {
 
         _CalculateMovement(movementInput, a_characterController->outVelocity);
 
-        // Reset fallStartHeight when actively thrusting upward (e.g. air jump), otherwise track peak height like vanilla
+        // Reset fallStartHeight unless Z-motion is descending, otherwise track peak height like vanilla
         RE::hkVector4 currentPosition{};
         a_characterController->GetPosition(currentPosition, true);
         const float currentHeight = currentPosition.quad.m128_f32[2] * 69.99125f;
-        if (a_characterController->velocityMod.quad.m128_f32[2] > 0.0f ||
+        if (a_characterController->velocityMod.quad.m128_f32[2] >= 0.0f ||
             currentHeight > a_characterController->fallStartHeight) {
             a_characterController->fallStartHeight = currentHeight;
         }
+
         a_characterController->fallTime = 0.0f;
     }
 }
