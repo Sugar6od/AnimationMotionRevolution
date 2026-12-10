@@ -209,6 +209,12 @@ namespace AnimationMotionRevolution {
     class ActiveZMotionTracker {
     public:
         static void Add(const RE::hkpCharacterContext* a_context) {
+            if (count.load(std::memory_order_acquire) > 0) {
+                RE::BSReadLockGuard lockguard(lock);
+                if (std::ranges::find(contexts, a_context) != contexts.end()) {
+                    return;
+                }
+            }
             RE::BSWriteLockGuard lockguard(lock);
             if (std::ranges::find(contexts, a_context) == contexts.end()) {
                 if (contexts.empty()) {

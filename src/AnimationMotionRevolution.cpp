@@ -53,12 +53,9 @@ namespace AnimationMotionRevolution {
     template RE::NiPoint3 MotionTrack<RE::NiPoint3>::Evaluate(float a_motionTime) const noexcept;
     template float MotionTrack<float>::Evaluate(float a_motionTime) const noexcept;
 
-    // Extracts custom translation/rotation data from animation annotations
+    // Extracts custom translation/rotation data from animation annotations (caller guarantees non-null a_animation)
     AnimMotionData ParseAnnotations(const RE::hkaAnimation* a_animation) {
         AnimMotionData parsedMotionData{.animation = a_animation};
-        if (!a_animation) {
-            return parsedMotionData;
-        }
 
         constexpr std::string_view animmotionPrefix = "animmotion ";
         constexpr std::string_view animrotationPrefix = "animrotation ";

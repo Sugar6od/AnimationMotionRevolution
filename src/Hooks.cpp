@@ -32,13 +32,19 @@ namespace Hooks {
             return;
         }
 
-        auto parsedMotionData = AnimationMotionRevolution::ParseAnnotations(boundAnimation);
-        if (!parsedMotionData.Empty()) {
-            RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
-            characterClipAnimMotionMap->AddOrIncrement(hkbCharacter, clipName, std::move(parsedMotionData));
+        if (boundAnimation) {
+            auto parsedMotionData = AnimationMotionRevolution::ParseAnnotations(boundAnimation);
+            if (!parsedMotionData.Empty()) {
+                {
+                    RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
+                    characterClipAnimMotionMap->AddOrIncrement(hkbCharacter, clipName, std::move(parsedMotionData));
+                }
+                _ComputeStartTime(a_this);
+                return;
+            }
         }
         // Clear stale motion if this clip switched to an animation without custom motion
-        else if (previousAnimation) {
+        if (previousAnimation) {
             RE::BSWriteLockGuard lockguard(characterClipAnimMotionMap->lock);
             characterClipAnimMotionMap->Remove(hkbCharacter, clipName, previousAnimation, false);
         }
